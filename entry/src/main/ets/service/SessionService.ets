@@ -47,6 +47,8 @@ export class SessionService {
   private dataPointCount: number = 0;
   private snapshotTimer: number = -1;
   private saveTimer: number = -1;
+  private periodicSaving: boolean = false;
+  private saveVersion: number = 0;
   private listeners: Set<() => void> = new Set();
 
   static getInstance(): SessionService {
@@ -84,7 +86,7 @@ export class SessionService {
     this.sessionId = `${d.getFullYear()}${this.p2(d.getMonth() + 1)}${this.p2(d.getDate())}_${this.p2(d.getHours())}${this.p2(d.getMinutes())}${this.p2(d.getSeconds())}_${devShort}`;
 
     this.snapshotTimer = setInterval(() => { this.takeSnapshot(); }, 1000);
-    this.saveTimer = setInterval(() => { this.doSave(); }, 10000);
+    this.saveTimer = setInterval(() => { this.save(true); }, 10000);
 
     console.info('[Session] started: ' + this.sessionId);
   }
@@ -127,9 +129,16 @@ export class SessionService {
   // ========== doSave 改为 public，EntryAbility 在退后台时调用 ==========
 
   doSave(): void {
-    if (this.snapshots.length === 0) return;
+    this.save(false);
+  }
+
+  private async save(periodic: boolean): Promise<void> {
+    if (this.snapshots.length === 0 || (periodic && this.periodicSaving)) return;
+    const version: number = ++this.saveVersion;
+    const tempPath: string = SESSIONS_DIR + 'session.tmp';
+    let removeTemp: boolean = false;
+    if (periodic) this.periodicSaving = true;
     try {
-      fileIo.mkdirSync(SESSIONS_DIR, true);
       const n = this.dataPointCount || 1;
       const now = Date.now();
       const end = this.active ? now : this.startTime + this.snapshots[this.snapshots.length - 1].sec * 1000;
@@ -149,14 +158,40 @@ export class SessionService {
         snapshots: this.snapshots
       };
       const path = SESSIONS_DIR + 'session_' + this.sessionId + '.json';
-      const fd = fileIo.openSync(path, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
-      fileIo.writeSync(fd.fd, JSON.stringify(data));
-      fileIo.closeSync(fd.fd);
+      const content: string = JSON.stringify(data);
+      const mode: number = fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC;
+      if (periodic) {
+        await fileIo.mkdir(SESSIONS_DIR, true);
+        const file: fileIo.File = await fileIo.open(tempPath, mode);
+        removeTemp = true;
+        try {
+          await fileIo.write(file.fd, content);
+        } finally {
+          await fileIo.close(file);
+        }
+        // 检查版本与替换文件之间不能让退后台或结束会话的同步保存插入。
+        if (version !== this.saveVersion) return;
+        fileIo.renameSync(tempPath, path);
+        removeTemp = false;
+      } else {
+        fileIo.mkdirSync(SESSIONS_DIR, true);
+        const file: fileIo.File = fileIo.openSync(path, mode);
+        try {
+          fileIo.writeSync(file.fd, content);
+        } finally {
+          fileIo.closeSync(file);
+        }
+      }
       console.info('[Session] saved: ' + path);
       this.cleanup();
       this.notify();
     } catch (e) {
       console.error('[Session] save failed: ' + JSON.stringify(e));
+    } finally {
+      if (removeTemp) {
+        try { await fileIo.unlink(tempPath); } catch (e) {}
+      }
+      if (periodic) this.periodicSaving = false;
     }
   }
 
